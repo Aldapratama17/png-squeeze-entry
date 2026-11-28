@@ -7,7 +7,7 @@ const crcTable=new Uint32Array(256);
 for(let i=0;i<256;i++){let c=i;for(let j=0;j<8;j++)c=(c>>>1)^((c&1)?0xedb88320:0);crcTable[i]=c;}
 function crc(b){let c=0xffffffff;for(const v of b)c=crcTable[(c^v)&255]^(c>>>8);return(c^0xffffffff)>>>0;}
 function chunk(t,b){const r=Buffer.alloc(b.length+12);r.writeUInt32BE(b.length);r.write(t,4);r.set(b,8);r.writeUInt32BE(crc(r.subarray(4,-4)),r.length-4);return r;}
-function png(f,z){const h=Buffer.alloc(13);h.writeUInt32BE(W);h.writeUInt32BE(H,4);h[8]=8;h[9]=f.ct;return Buffer.concat([signature,chunk('IHDR',h),...(f.plte?[chunk('PLTE',f.plte)]:[]),...(f.trns?[chunk('tRNS',f.trns)]:[]),chunk('IDAT',z),chunk('IEND',Buffer.alloc(0))]);}
+function png(f,z){const h=Buffer.alloc(13);h.writeUInt32BE(W);h.writeUInt32BE(H,4);h[8]=f.depth??8;h[9]=f.ct;return Buffer.concat([signature,chunk('IHDR',h),...(f.plte?[chunk('PLTE',f.plte)]:[]),...(f.trns?[chunk('tRNS',f.trns)]:[]),chunk('IDAT',z),chunk('IEND',Buffer.alloc(0))]);}
 function paeth(a,b,c){const x=b-c,y=a-c,ax=Math.abs(x),ay=Math.abs(y),az=Math.abs(x+y);return ax<=ay&&ax<=az?a:ay<=az?b:c;}
 // Independent parser/unfilter/expander verifies the bytes that are actually written.
 function decode(p,stored=false){
@@ -26,11 +26,11 @@ function decode(p,stored=false){
     else if(t==='IEND'){if(n)throw Error('IEND');ended=true;}
     else throw Error('unknown chunk');a+=n+12;
   }
-  const ct=h?.[9],bpp=({0:1,2:3,3:1,4:2,6:4})[ct];
-  if(!ended||!ids.length||!bpp||h.readUInt32BE(0)!==W||h.readUInt32BE(4)!==H||h[8]!==8||h[10]||h[11]||h[12]||(stored&&ct!==6))throw Error('format');
+  const ct=h?.[9],depth=h?.[8],bpp=({0:1,2:3,3:1,4:2,6:4})[ct];
+  if(!ended||!ids.length||!bpp||h.readUInt32BE(0)!==W||h.readUInt32BE(4)!==H||(ct===3?![1,2,4,8].includes(depth):depth!==8)||h[10]||h[11]||h[12]||(stored&&ct!==6))throw Error('format');
   if(ct===3&&!plte)throw Error('missing palette');
   if(trns&&((ct===3&&trns.length>plte.length/3)||((ct===0||ct===2)&&(trns.length!==(ct===0?2:6)||trns.some((v,i)=>!(i&1)&&v)))||ct===4||ct===6))throw Error('transparency');
-  const stride=W*bpp,raw=inflateSync(Buffer.concat(ids),{maxOutputLength:H*(stride+1)+1});
+  const stride=ct===3?Math.ceil(W*depth/8):W*bpp,raw=inflateSync(Buffer.concat(ids),{maxOutputLength:H*(stride+1)+1});
   if(raw.length!==H*(stride+1))throw Error('inflated length');const s=Buffer.alloc(H*stride);
   for(let y=0;y<H;y++){
     const t=raw[y*(stride+1)],o=y*stride,r=y*(stride+1)+1;if(t>4||(stored&&t!==0))throw Error('filter');
@@ -39,7 +39,7 @@ function decode(p,stored=false){
   if(ct===6)return s;
   const rgba=Buffer.alloc(W*H*4),key=trns?(ct===0?trns[1]:(trns[1]<<16)|(trns[3]<<8)|trns[5]):-1;
   for(let i=0,d=0;i<W*H;i++,d+=4){const k=i*bpp;
-    if(ct===3){const e=s[i];if(e>=plte.length/3)throw Error('palette index');rgba[d]=plte[e*3];rgba[d+1]=plte[e*3+1];rgba[d+2]=plte[e*3+2];rgba[d+3]=trns&&e<trns.length?trns[e]:255;}
+    if(ct===3){const bit=i*depth,e=(s[Math.floor(bit/8)]>>(8-depth-bit%8))&((1<<depth)-1);if(e>=plte.length/3)throw Error('palette index');rgba[d]=plte[e*3];rgba[d+1]=plte[e*3+1];rgba[d+2]=plte[e*3+2];rgba[d+3]=trns&&e<trns.length?trns[e]:255;}
     else if(ct===0||ct===4){rgba[d]=rgba[d+1]=rgba[d+2]=s[k];rgba[d+3]=ct===4?s[k+1]:s[k]===key?0:255;}
     else{rgba[d]=s[k];rgba[d+1]=s[k+1];rgba[d+2]=s[k+2];rgba[d+3]=((s[k]<<16)|(s[k+1]<<8)|s[k+2])===key?0:255;}
   }return rgba;
@@ -57,10 +57,10 @@ function forms(rgba){
     const colors=[...counts].map(([word,count])=>({word,count,r:word&255,g:(word>>>8)&255,b:(word>>>16)&255,a:word>>>24}));
     for(const order of (grey?['count']:['count','luma','first'])){
       const entries=colors.slice();entries.sort((a,b)=>(a.a===255)-(b.a===255)||(a.a!==255?a.a-b.a:0)||(order==='count'?b.count-a.count:order==='luma'?299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b):0));
-      const map=new Map(entries.map((c,i)=>[c.word,i])),s=Buffer.alloc(W*H),p=Buffer.alloc(entries.length*3);let nt=0;
+      const depth=entries.length<=2?1:entries.length<=4?2:entries.length<=16?4:8,stride=Math.ceil(W*depth/8),map=new Map(entries.map((c,i)=>[c.word,i])),s=Buffer.alloc(H*stride),p=Buffer.alloc(entries.length*3);let nt=0;
       entries.forEach((c,i)=>{p[i*3]=c.r;p[i*3+1]=c.g;p[i*3+2]=c.b;if(c.a!==255)nt=i+1;});
-      for(let i=0;i<s.length;i++)s[i]=map.get(rgba.readUInt32LE(i*4));
-      out.push({ct:3,bpp:1,s,plte:p,trns:nt?Buffer.from(entries.slice(0,nt).map(c=>c.a)):null,name:'palette-'+order,screenOnly:grey});
+      for(let i=0;i<W*H;i++){const x=i%W,y=Math.floor(i/W),v=map.get(rgba.readUInt32LE(i*4)),bit=x*depth;s[y*stride+(bit>>3)]|=v<<(8-depth-(bit&7));}
+      out.push({ct:3,bpp:1,stride,depth,s,plte:p,trns:nt?Buffer.from(entries.slice(0,nt).map(c=>c.a)):null,name:'palette-'+order,screenOnly:grey});
     }
   }
   if(many||grey){
@@ -71,7 +71,7 @@ function forms(rgba){
   }return out;
 }
 function filterRows(f){
-  const stride=W*f.bpp,n=H*(stride+1),fixed=Array.from({length:5},()=>Buffer.allocUnsafe(n));
+  const stride=f.stride??W*f.bpp,n=H*(stride+1),fixed=Array.from({length:5},()=>Buffer.allocUnsafe(n));
   const sum=Buffer.allocUnsafe(n),pairs=Buffer.allocUnsafe(n),entropy=Buffer.allocUnsafe(n),seen=new Int32Array(65536);let stamp=0;
   for(let y=0;y<H;y++){
     const o=y*stride,r=y*(stride+1);let bestS=Infinity,bestP=Infinity,bestE=Infinity,ts=0,tp=0,te=0;
@@ -89,7 +89,7 @@ function filterRows(f){
   }return{fixed,variants:[...fixed.map((raw,i)=>({raw,name:String(i)})),{raw:sum,name:'sum'},{raw:pairs,name:'pairs'},{raw:entropy,name:'entropy'}]};
 }
 function brute(f,fixed,level){
-  const stride=W*f.bpp+1,out=Buffer.allocUnsafe(H*stride);
+  const stride=(f.stride??W*f.bpp)+1,out=Buffer.allocUnsafe(H*stride);
   for(let y=0;y<H;y++){
     const o=y*stride,dict=out.subarray(Math.max(0,o-32768),o);let best=Infinity,bt=0;
     for(let t=0;t<5;t++){const z=deflateSync(fixed[t].subarray(o,o+stride),{level,memLevel:9,...(o?{dictionary:dict}:{})});if(z.length<best){best=z.length;bt=t;}}
@@ -107,19 +107,23 @@ for(let k=0;k<DB.length;k++)for(let i=DB[k];i<=(k===29?32768:DB[k+1]-1);i++)DC[i
 function tree(freq,max=15){
   const active=[];for(let i=0;i<freq.length;i++)if(freq[i])active.push(i);
   if(active.length<2)for(let i=0;active.length<2;i++)if(!active.includes(i))active.push(i);
-  const nodes=active.map(i=>({w:freq[i]||1,s:i}));
-  while(nodes.length>1){nodes.sort((a,b)=>a.w-b.w);const a=nodes.shift(),b=nodes.shift();nodes.push({w:a.w+b.w,a,b});}
-  const lengths=new Uint8Array(freq.length),counts=new Int32Array(max+1);let overflow=0;
-  function walk(n,d){if(n.s!==undefined){if(d>max){d=max;overflow++;}counts[d]++;}else{walk(n.a,d+1);walk(n.b,d+1);}}walk(nodes[0],0);
-  while(overflow>0){let b=max-1;while(!counts[b])b--;counts[b]--;counts[b+1]+=2;counts[max]--;overflow-=2;}
-  active.sort((a,b)=>(freq[a]||1)-(freq[b]||1)||a-b);let at=0;
-  for(let b=max;b>0;b--)for(let k=0;k<counts[b];k++)lengths[active[at++]]=b;
+  const leaves=active.map(s=>({w:freq[s]||1,s})).sort((a,b)=>a.w-b.w||a.s-b.s),limit=2*leaves.length-2;
+  let list=leaves;
+  for(let level=1;level<max;level++){
+    const packages=[];for(let i=0;i+1<list.length;i+=2)packages.push({w:list[i].w+list[i+1].w,a:list[i],b:list[i+1]});
+    const next=[];let i=0,j=0;while(next.length<limit&&(i<leaves.length||j<packages.length)){
+      if(j>=packages.length||i<leaves.length&&leaves[i].w<=packages[j].w)next.push(leaves[i++]);else next.push(packages[j++]);
+    }list=next;
+  }
+  const lengths=new Uint8Array(freq.length);function assign(n){if(n.s!==undefined)lengths[n.s]++;else{assign(n.a);assign(n.b);}}
+  for(let i=0;i<limit;i++)assign(list[i]);
+  const counts=new Int32Array(max+1);for(const n of lengths)if(n)counts[n]++;
   const codes=new Uint16Array(freq.length),next=new Uint16Array(max+1);let c=0;
   for(let b=1;b<=max;b++){c=(c+counts[b-1])*2;next[b]=c;}
   for(let i=0;i<freq.length;i++){let n=lengths[i],v=next[n]++,r=0;for(let j=0;j<n;j++){r=(r<<1)|(v&1);v>>>=1;}codes[i]=r;}
   return{lengths,codes};
 }
-function optimal(raw,blockSize=262144){
+function optimal(raw,blockSize=raw.length){
   const N=raw.length,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),ml=new Uint16Array(N),md=new Uint16Array(N);
   for(let i=0;i<N-2;i++){
     const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=64;const limit=Math.min(258,N-i);
@@ -170,22 +174,24 @@ function optimal(raw,blockSize=262144){
   const tail=Buffer.alloc(4);tail.writeUInt32BE(((b<<16)|a)>>>0);return Buffer.concat([Buffer.from([0x78,0xda]),Buffer.from(bytes),tail]);
 }
 function optimize(rgba){
-  let best=null;const shortlist=[];
+  const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map();
   function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);if(!best||size<best.size)best={f,raw,name,z,size};return{f,raw,name,z,size};}
-  for(const f of forms(rgba)){
-    if(f.screenOnly){const raw=Buffer.alloc(H*(W+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*W,(y+1)*W),y*(W+1)+1);shortlist.push(trial(f,raw,'0',{level:6}));continue;}
+  function record(c){const prev=formBest.get(c.f);if(!prev||c.size<prev.size)formBest.set(c.f,c);}
+  for(const f of fs){
+    if(f.screenOnly){const stride=f.stride??W,raw=Buffer.alloc(H*(stride+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);record(trial(f,raw,'0',{level:6}));continue;}
     const{fixed,variants}=filterRows(f);
     if(f.ct!==3||f.name==='palette-luma')variants.push({raw:brute(f,fixed,4),name:'brute4'});
-    for(const{raw,name}of variants)shortlist.push(trial(f,raw,name,{level:6}));
+    for(const{raw,name}of variants)record(trial(f,raw,name,{level:6}));
   }
-  shortlist.sort((a,b)=>a.size-b.size);
-  for(const c of shortlist.slice(0,1)){
+  const filtered=performance.now();
+  for(const c of formBest.values()){
     for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
     for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
     for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});
   }
-  try{const z=optimal(best.raw);if(z.length<best.z.length&&inflateSync(z).equals(best.raw))best={...best,z,size:best.size-best.z.length+z.length};}catch(err){console.error('optimal parse fallback:',String(err));}
-  return best;
+  const swept=performance.now();
+  for(const c of formBest.values()){try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}}
+  const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
 export { decode, forms, png, filterRows, optimal };
@@ -196,4 +202,5 @@ if(process.env.PNG_SQUEEZE_LIBRARY!=='1')for(const id of readdirSync(input).sort
   mkdirSync(join(output,id),{recursive:true});const target=join(output,id,'image.png');writeFileSync(target,result);
   if(!decode(readFileSync(target)).equals(rgba)){writeFileSync(target,original);throw Error('disk verification');}
   console.log(id,result.length,best.f.name,best.name,((performance.now()-start)/1000).toFixed(3)+'s');
+  console.error(id,JSON.stringify(best.timing));
 }
