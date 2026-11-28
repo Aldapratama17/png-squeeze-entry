@@ -55,7 +55,7 @@ function forms(rgba){
   const out=[];
   if(!many){
     const colors=[...counts].map(([word,count])=>({word,count,r:word&255,g:(word>>>8)&255,b:(word>>>16)&255,a:word>>>24}));
-    for(const order of (grey?['count']:['count','luma','first'])){
+    for(const order of (grey?['count','first']:['count','luma','first'])){
       const entries=colors.slice();entries.sort((a,b)=>(a.a===255)-(b.a===255)||(a.a!==255?a.a-b.a:0)||(order==='count'?b.count-a.count:order==='luma'?299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b):0));
       const depth=entries.length<=2?1:entries.length<=4?2:entries.length<=16?4:8,stride=Math.ceil(W*depth/8),map=new Map(entries.map((c,i)=>[c.word,i])),s=Buffer.alloc(H*stride),p=Buffer.alloc(entries.length*3);let nt=0;
       entries.forEach((c,i)=>{p[i*3]=c.r;p[i*3+1]=c.g;p[i*3+2]=c.b;if(c.a!==255)nt=i+1;});
@@ -124,7 +124,7 @@ function tree(freq,max=15){
   return{lengths,codes};
 }
 function optimal(raw,blockSize=raw.length){
-  const N=raw.length,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),ml=new Uint16Array(N),md=new Uint16Array(N);
+  const N=raw.length,passes=N>3500000?4:5,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),ml=new Uint16Array(N),md=new Uint16Array(N);
   for(let i=0;i<N-2;i++){
     const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=64;const limit=Math.min(258,N-i);
     if(i&&ml[i-1]>3&&md[i-1]===1){best=Math.min(limit,ml[i-1]-1);dist=1;while(best<limit&&raw[i+best]===raw[i+best-1])best++;}
@@ -147,7 +147,8 @@ function optimal(raw,blockSize=raw.length){
     // Greedy frequencies seed a backwards shortest path over useful match lengths.
     for(let i=start;i<end;){const l=Math.min(ml[i],end-i);if(l>=3){lf[257+LC[l]]++;df[DC[md[i]]]++;i+=l;}else lf[raw[i++]]++;}
     let lt,dt;
-    for(let pass=0;pass<2;pass++){
+    for(let pass=0;pass<passes;pass++){
+      const oldLf=lf,oldDf=df;
       lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Float64Array.from(dt.lengths,v=>v||12);
       for(let j=n-1;j>=0;j--){const i=start+j;let best=lc[raw[i]]+cost[j+1],chosen=1,max=Math.min(ml[i],n-j);
         if(max>=3){const d=DC[md[i]],base=dc[d]+DE[d];
@@ -157,6 +158,7 @@ function optimal(raw,blockSize=raw.length){
       }
       lf=new Uint32Array(286);df=new Uint32Array(30);lf[256]=1;
       for(let j=0;j<n;){const l=choices[j];if(l>=3){lf[257+LC[l]]++;df[DC[md[start+j]]]++;}else lf[raw[start+j]]++;j+=l;}
+      let same=true;for(let i=0;i<lf.length;i++)if(lf[i]!==oldLf[i]){same=false;break;}if(same)for(let i=0;i<df.length;i++)if(df[i]!==oldDf[i]){same=false;break;}if(same)break;
     }
     lt=tree(lf);dt=tree(df);let nl=286,nd=30;while(nl>257&&!lt.lengths[nl-1])nl--;while(nd>1&&!dt.lengths[nd-1])nd--;
     const lens=[...lt.lengths.subarray(0,nl),...dt.lengths.subarray(0,nd)],runs=[],cf=new Uint32Array(19);
@@ -186,11 +188,11 @@ function optimize(rgba){
   const filtered=performance.now();
   for(const c of formBest.values()){
     for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
-    for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
-    for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});
+    if(!c.f.screenOnly){for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
+      for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});}
   }
   const swept=performance.now();
-  for(const c of formBest.values()){try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}}
+  for(const c of formBest.values()){if(c.f.name==='palette-luma')continue;try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}}
   const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
