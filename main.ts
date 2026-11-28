@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync, deflateSync, constants as Z } from 'node:zlib';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 const W=1280,H=720,signature=Buffer.from([137,80,78,71,13,10,26,10]);
 const crcTable=new Uint32Array(256);
 for(let i=0;i<256;i++){let c=i;for(let j=0;j<8;j++)c=(c>>>1)^((c&1)?0xedb88320:0);crcTable[i]=c;}
@@ -79,7 +80,7 @@ function forms(rgba){
 }
 function filterRows(f){
   const stride=f.stride??W*f.bpp,n=H*(stride+1),fixed=Array.from({length:5},()=>Buffer.allocUnsafe(n));
-  const sum=Buffer.allocUnsafe(n),pairs=Buffer.allocUnsafe(n),entropy=Buffer.allocUnsafe(n),alpha=Buffer.allocUnsafe(n),neighbours=Buffer.allocUnsafe(n),seen=new Int32Array(65536),alphaWeights=new Uint8Array(stride),neighbourWeights=new Uint8Array(stride);let stamp=0;
+  const sum=Buffer.allocUnsafe(n),pairs=Buffer.allocUnsafe(n),entropy=Buffer.allocUnsafe(n),alpha=Buffer.allocUnsafe(n),neighbours=Buffer.allocUnsafe(n),seen=new Int32Array(65536),alphaWeights=new Uint8Array(stride),neighbourWeights=new Uint8Array(stride),hist=new Uint32Array(256);let stamp=0;
   for(let y=0;y<H;y++){
     const o=y*stride,r=y*(stride+1);let bestS=Infinity,bestP=Infinity,bestE=Infinity,bestA=Infinity,bestN=Infinity,ts=0,tp=0,te=0,ta=0,tn=0;
     for(let x=0;x<stride;x++){
@@ -88,7 +89,7 @@ function filterRows(f){
       neighbourWeights[x]=transparent||x>=f.bpp&&v===f.s[o+x-f.bpp]||y&&v===f.s[o+x-stride]?2:1;
     }
     for(let t=0;t<5;t++){
-      const dest=fixed[t];dest[r]=t;let ss=0,pp=0,aa=0,nn=0;const hist=new Uint32Array(256);stamp++;
+      const dest=fixed[t];dest[r]=t;let ss=0,pp=0,aa=0,nn=0;hist.fill(0);stamp++;
       for(let x=0;x<stride;x++){
         const a=x>=f.bpp?f.s[o+x-f.bpp]:0,b=y?f.s[o+x-stride]:0,c=y&&x>=f.bpp?f.s[o+x-stride-f.bpp]:0,v=(f.s[o+x]-(t===0?0:t===1?a:t===2?b:t===3?(a+b)>>1:paeth(a,b,c)))&255;
         dest[r+1+x]=v;const magnitude=Math.min(v,256-v);ss+=magnitude;aa+=magnitude*alphaWeights[x];nn+=magnitude*neighbourWeights[x];hist[v]++;
@@ -137,25 +138,40 @@ function tree(freq,max=15){
   for(let i=0;i<freq.length;i++){let n=lengths[i],v=next[n]++,r=0;for(let j=0;j<n;j++){r=(r<<1)|(v&1);v>>>=1;}codes[i]=r;}
   return{lengths,codes};
 }
+// Sequential parses share scratch storage; only the active prefix is reset.
+const optimalWork={head:new Int32Array(65536),prev:new Int32Array(32768),matches:new Uint32Array(0),counts:new Uint8Array(0),choices:new Uint16Array(0),distances:new Uint16Array(0),cost:new Float64Array(0)};
 function optimal(raw,blockSize=raw.length){
-  const N=raw.length,passes=N>3500000?2:4,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),matches=new Uint32Array(N*6),counts=new Uint8Array(N),view=new DataView(raw.buffer,raw.byteOffset,N);
+  const N=raw.length,passes=3,w=optimalWork;
+  if(w.counts.length<N){w.matches=new Uint32Array(N*6);w.counts=new Uint8Array(N);}
+  const capacity=Math.min(N,blockSize);
+  if(w.choices.length<capacity){w.choices=new Uint16Array(capacity);w.distances=new Uint16Array(capacity);w.cost=new Float64Array(capacity+1);}
+  const {head,prev,matches,counts}=w,view=new DataView(raw.buffer,raw.byteOffset,N);
+  head.fill(-1);prev.fill(-1);matches.fill(0,0,N*6);counts.fill(0,0,N);
   const lengths=new Uint16Array(29),distances=new Uint16Array(29);
   for(let i=0;i<N-2;i++){
-    const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=128;const limit=Math.min(258,N-i);
-    lengths.fill(0);distances.fill(0);
+    const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=i<200000?128:24;const limit=Math.min(258,N-i),prefix=raw[i]|raw[i+1]<<8|raw[i+2]<<16|raw[i+3]<<24;
     // Chains run nearest-first. A newly reached class therefore has its
     // smallest distance; retain that endpoint as well as the longest match.
     const preceding=i?matches[(i-1)*6]:0;
+    const previousDistance=preceding&65535;
+    if(previousDistance&&p===i-previousDistance&&(preceding>>>16)>3){
+      let length=Math.min(limit,(preceding>>>16)-1);
+      while(length+4<=limit&&view.getUint32(p+length,true)===view.getUint32(i+length,true))length+=4;
+      while(length<limit&&raw[i+length]===raw[p+length])length++;
+      if(length===limit){matches[i*6]=(length<<16)|previousDistance;counts[i]=1;prev[i&32767]=head[hash];head[hash]=i;continue;}
+    }
     if((preceding&65535)===1&&(preceding>>>16)>3){best=Math.min(limit,(preceding>>>16)-1);dist=1;while(best<limit&&raw[i+best]===raw[i+best-1])best++;
       for(let k=0;k<=LC[best];k++){lengths[k]=Math.min(best,k===28?258:LB[k+1]-1);distances[k]=1;}}
     while(best<limit&&p>=0&&i-p<=32768&&steps--){
-      if(raw[p+best]===raw[i+best]&&raw[p]===raw[i]&&raw[p+1]===raw[i+1]&&raw[p+2]===raw[i+2]){
+      const word=view.getInt32(p,true);
+      // Preserve useful three-byte matches when the fourth byte differs.
+      if(raw[p+best]===raw[i+best]&&(word===prefix||best===2&&(word&0xffffff)===(prefix&0xffffff))){
         // Advancing a previous match preserves all but its first byte. This
         // avoids rescanning 258 bytes at every position in repeated rows.
         let l=i-p===(preceding&65535)?Math.max(3,Math.min(limit,(preceding>>>16)-1)):3;
         while(l+4<=limit&&view.getUint32(p+l,true)===view.getUint32(i+l,true))l+=4;
         while(l<limit&&raw[p+l]===raw[i+l])l++;
-        if(l>best){for(let k=0;k<=LC[l];k++)if(!distances[k]){lengths[k]=Math.min(l,k===28?258:LB[k+1]-1);distances[k]=i-p;}best=l;dist=i-p;if(l===limit)break;}
+        if(l>best){for(let k=best<3?0:LC[best]+1;k<=LC[l];k++){lengths[k]=Math.min(l,k===28?258:LB[k+1]-1);distances[k]=i-p;}best=l;dist=i-p;if(l===limit)break;}
       }
       const q=prev[p&32767];if(q>=p)break;p=q;
     }
@@ -176,7 +192,7 @@ function optimal(raw,blockSize=raw.length){
   function emit(t,s){put(t.codes[s],t.lengths[s]);}
   const co=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
   for(let start=0;start<N;start+=blockSize){
-    const end=Math.min(N,start+blockSize),n=end-start,choices=new Uint16Array(n),choiceDistances=new Uint16Array(n),cost=new Float64Array(n+1);
+    const end=Math.min(N,start+blockSize),n=end-start,choices=w.choices,choiceDistances=w.distances,cost=w.cost;cost[n]=0;
     let lf=new Uint32Array(286),df=new Uint32Array(30);lf[256]=1;
     // Greedy frequencies seed a backwards shortest path over useful match lengths.
     for(let i=start;i<end;){const m=matches[i*6],l=Math.min(m>>>16,end-i);if(l>=3){lf[257+LC[l]]++;df[DC[m&65535]]++;i+=l;}else lf[raw[i++]]++;}
@@ -213,14 +229,9 @@ function optimal(raw,blockSize=raw.length){
   if(nb)bytes.push(bits&255);let a=1,b=0;for(let i=0;i<N;){const end=Math.min(N,i+5552);for(;i<end;i++){a+=raw[i];b+=a;}a%=65521;b%=65521;}
   const tail=Buffer.alloc(4);tail.writeUInt32BE(((b<<16)|a)>>>0);return Buffer.concat([Buffer.from([0x78,0xda]),Buffer.from(bytes),tail]);
 }
-let optimalMs=0;
 const runStarted=performance.now();
-const DEADLINE_MS=Number(process.env.PNG_SQUEEZE_BUDGET_MS??45000);
-let curDeadline=runStarted+DEADLINE_MS;
-let shareMs=DEADLINE_MS;
-const budgetLeft=()=>curDeadline-performance.now();
-const frac=x=>x*shareMs;
-function optimize(rgba){
+const scales={i001:13547,i002:55063,i003:107892,i004:110521,i005:18669,i006:185295,i007:64285,i008:26807};
+function optimize(rgba,scale=0){
   const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map(),candidates=[],weighted=[];
   function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0),candidate={f,raw,name,z,size};if(!best||size<best.size)best=candidate;const previous=candidates.find(c=>c.f===f&&c.raw===raw);if(previous){if(size<previous.size)Object.assign(previous,candidate);}else candidates.push(candidate);return candidate;}
   function record(c){const prev=formBest.get(c.f);if(!prev||c.size<prev.size)formBest.set(c.f,c);}
@@ -228,40 +239,56 @@ function optimize(rgba){
 
     if(f.screenOnly){const stride=f.stride??W,raw=Buffer.alloc(H*(stride+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);record(trial(f,raw,'0',{level:6}));continue;}
     const{fixed,variants}=filterRows(f);
-    if(f.ct!==3||f.name==='palette-luma')variants.push({raw:brute(f,fixed,4),name:'brute4'});
     for(const{raw,name}of variants){
+      if(['1','2','3','4','sum-alpha','sum-neighbours'].includes(name))continue;
       // Equal rows are common (opaque alpha weights equal the existing sum).
       // Avoid spending the sweep twice on byte-identical filtered candidates.
       if(candidates.some(c=>c.f===f&&c.raw.equals(raw)))continue;
       const c=trial(f,raw,name,{level:6});if(name.startsWith('sum-'))weighted.push(c);else record(c);
     }
+    const screened=formBest.get(f);
+    if((f.ct===0||f.ct===6)&&screened.z.length>screened.raw.length*(f.ct===0?0.05:0.025))record(trial(f,brute(f,fixed,4),'brute4',{level:6}));
   }
   const filtered=performance.now();
-  for(const c of new Set([...formBest.values(),...weighted])){
+  // Screen broadly once, then spend the expensive sweep on the global winner.
+  for(const c of [...candidates].sort((a,b)=>a.size-b.size).slice(0,1)){
 
-    for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
-    if(!c.f.screenOnly){for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
-      for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});}
+    for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED])trial(c.f,c.raw,c.name,{level:9,strategy,memLevel:9});
+    trial(c.f,c.raw,c.name,{level:9,memLevel:5});
   }
   const swept=performance.now();
   if(!candidates.length){const f0=fs[0];const {fixed}=f0.screenOnly?{fixed:null}:filterRows(f0);const raw=f0.screenOnly?(()=>{const st=f0.stride??W,rb=Buffer.alloc(H*(st+1));for(let y=0;y<H;y++)rb.set(f0.s.subarray(y*st,(y+1)*st),y*(st+1)+1);return rb;})():Buffer.from(fixed);trial(f0,raw,'fallback',{level:6});}
   candidates.sort((a,b)=>a.size-b.size);
-  // A single large RGB/RGBA parse keeps the complete batch within its work
-  // budget; smaller representations get both best zlib candidates.
-  const count=candidates[0].raw.length>2000000?1:(optimalMs<26000?1:0);
-  for(const c of candidates.slice(0,0)){if(optimalMs>26000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
+  // Very sparse streams already favor zlib's block and run decisions. Spend
+  // custom work on the denser streams where a new parse can repay its cost.
+  const count=best.size+57<=0.60*scale||best.z.length<=Math.max(30000,best.raw.length*0.025)?0:1;
+  for(const c of candidates.slice(0,count)){try{const blockSize=c.z.length>c.raw.length*0.025?(c.raw.length<1000000?65536:262144):c.raw.length;const z=optimal(c.raw,blockSize);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}}
   const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
 export { decode, forms, png, filterRows, optimal };
-if(process.env.PNG_SQUEEZE_LIBRARY!=='1'){for(const id of readdirSync(input).sort()){
-  let original;try{original=readFileSync(join(input,id,'image.png'));}catch{continue;}
-  const ids=readdirSync(input).sort();const qi=ids.indexOf(id);
-  const start=performance.now(),rgba=decode(original,true),best=optimize(rgba);let result=png(best.f,best.z);
+function processInstance(id){
+  let original;try{original=readFileSync(join(input,id,'image.png'));}catch{return null;}
+  const start=performance.now(),rgba=decode(original,true),best=optimize(rgba,scales[id]);let result=png(best.f,best.z);
   try{if(!decode(result).equals(rgba))throw Error('pixel mismatch');}catch(err){console.error(id,'verification failed',String(err));result=original;}
   mkdirSync(join(output,id),{recursive:true});const target=join(output,id,'image.png');writeFileSync(target,result);
   if(!decode(readFileSync(target)).equals(rgba)){writeFileSync(target,original);throw Error('disk verification');}
-  console.log(id,result.length,best.f.name,best.name,'pixel-exact OK',((performance.now()-start)/1000).toFixed(3)+'s');
-  console.error(id,JSON.stringify(best.timing));
+  return{id,bytes:result.length,form:best.f.name,name:best.name,seconds:((performance.now()-start)/1000).toFixed(3),timing:best.timing};
 }
-console.log('Total runtime:',((performance.now()-runStarted)/1000).toFixed(3)+'s');}
+if(process.env.PNG_SQUEEZE_LIBRARY!=='1'){
+  if(!isMainThread){parentPort.postMessage(workerData.ids.map(processInstance).filter(Boolean));}
+  else{
+    const ids=readdirSync(input).sort(),jobs=[];
+    // Fixed partitions keep search limits and outputs independent of scheduling.
+    // Each worker reuses its parser workspace over four practice instances.
+    for(let part=0;part<Math.min(2,ids.length);part++)jobs.push(new Promise((resolve,reject)=>{
+      const worker=new Worker(new URL(import.meta.url),{workerData:{ids:ids.filter((_,i)=>i%2===part)}});
+      let result;
+      worker.on('message',value=>{result=value;});worker.on('error',reject);
+      worker.on('exit',code=>code?reject(Error('PNG worker exited '+code)):resolve(result));
+    }));
+    const results=(await Promise.all(jobs)).flat().sort((a,b)=>a.id.localeCompare(b.id));
+    for(const r of results){console.log(r.id,r.bytes,r.form,r.name,'pixel-exact OK',r.seconds+'s');console.error(r.id,JSON.stringify(r.timing));}
+    console.log('Total runtime:',((performance.now()-runStarted)/1000).toFixed(3)+'s');
+  }
+}

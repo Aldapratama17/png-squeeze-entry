@@ -47,8 +47,12 @@ for(const count of [2,4,16]){
   }
   console.log('Exact: packed palette',count,'colors');
 }
-for(const raw of [Buffer.from('abcabcabcabc'.repeat(100)),Buffer.alloc(70000),Buffer.from(Array.from({length:70000},(_,i)=>(i*37+(i>>>7))&255))]){
-  const z=optimal(raw);assert(inflateSync(z).equals(raw));assert(z.equals(optimal(raw)));
+// Grow and shrink the shared scratch buffers, cross window/block boundaries,
+// and retain three-byte matches when the fourth byte differs.
+for(const raw of [Buffer.from('abcabcabcabc'.repeat(100)),Buffer.alloc(70000),Buffer.from(Array.from({length:70000},(_,i)=>(i*37+(i>>>7))&255)),Buffer.from('abcXabcYabcZ'),Buffer.from([1,2,3]),Buffer.from([7])]){
+  for(const blockSize of [raw.length,1024]){
+    const z=optimal(raw,blockSize);assert(inflateSync(z).equals(raw));assert(z.equals(optimal(raw,blockSize)));
+  }
 }
 const manifest=JSON.parse(readFileSync(`${kit}/practice/reference/manifest.json`));let total=0;
 for(const {id,key} of manifest.instances){

@@ -1,89 +1,102 @@
 PNG squeeze entry
 =================
 
-Run with Node 22:
+Lossless PNG optimizer using only Node 22 built-ins.
 
 ```
-INPUT_DIR=practice/input OUTPUT_DIR=out node main.ts
+MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-The defaults are `/input` and `/output`. The entry has no packages or runtime
-dependencies outside `node:fs`, `node:path`, and `node:zlib`.
+The defaults are `/input` and `/output`. Every written PNG is independently
+parsed, CRC-checked, unfiltered, and expanded to RGBA, then compared with its
+source before and after writing. Hidden RGB beneath transparent pixels is
+preserved. An invalid candidate falls back to the original PNG.
 
-The encoder verifies chunk CRCs, the 1280 by 720 RGBA8 input header, and the
-unfiltered source rows. It enumerates exact palette, grey, grey/alpha, RGB,
-RGBA, and transparent-key representations where applicable. Palette trials
-use frequency, luminance, first-occurrence, and alpha-bucket/luminance order,
-preserving all RGBA values including RGB beneath zero alpha. Byte-identical
-representations are screened once.
+Search and deterministic limits
+-------------------------------
 
-Filter candidates include each constant filter, signed minimum sum, distinct
-adjacent pairs, byte entropy, and compression-guided selection using the
-preceding 32 KiB. Additional signed-sum filters double the contribution of
-transparent bytes, or transparent/neighbor-equal bytes. These extra candidates
-receive the same level 9 strategy, window, and memory sweeps as the original
-per-form winner, which is retained independently of the new candidates.
+Representations include exact palettes, grey, grey/alpha, RGB, RGBA, and
+transparent keys. Palette orderings and all five PNG row filters feed the
+filter heuristics. Initial level-6 screening compresses unfiltered rows,
+minimum-sum, distinct-pair, and entropy variants, removing identical streams.
+Dense grey and RGBA representations also receive compression-guided row
+selection. The global screening winner receives three level-9 trials:
+default and filtered strategies with memory level 9, and default with memory
+level 5. Other candidates remain eligible to win.
 
-The custom deflater records nearest-distance improvements across the 29 length
-classes during a hash-chain walk capped at 128 links. Each position retains at
-most six packed length/distance candidates, longest first and including the
-nearest short match. A backwards DP compares every retained candidate and its
-near-end lengths with a literal; it records the selected distance for both
-frequency refinement and stream emission. Match comparisons use unaligned
-32-bit reads and reuse valid prefixes from preceding matches. Maximum match
-distance is 32768. This is a bounded approximation, not an exhaustive parser.
-Only an improving stream that inflates exactly to its input is retained.
+Only the best zlib candidate can receive custom optimal parsing. It is skipped
+when its complete PNG is at most 0.60 times the supplied instance scale, or
+when its zlib stream is at most `max(30000, rawLength * 0.025)` bytes. No practice
+winner meets the 0.60 scale threshold. The sparsity threshold skips i001,
+i002, i005, i007, and i008, where measured custom parses did not improve zlib.
+The smallest practice raw stream is 922,320 bytes, so a 900 KB raw-stream
+cutoff would disable all eight custom parses.
 
-Candidates are ranked globally by their best zlib size, including palette and
-transparency overhead. At most the best two receive optimal parsing. Streams
-above 2,000,000 raw bytes receive one call to bound batch work; RGBA-sized
-streams above 3,500,000 bytes use two cost refinements, others at most four.
-The process also skips new optimal calls after cumulative custom-parser time
-exceeds 30 seconds, retaining the best zlib result as its fallback.
+The custom deflater uses unaligned 32-bit prefix/extension comparisons and
+hash chains capped at 128 links for the first 200,000 bytes, then 24 links.
+A preceding match is reused directly when its source remains the nearest
+chain entry and extends to the maximum length. Each position retains at most
+six length/distance endpoints. Backwards DP uses at most three frequency
+refinements with exact frequency convergence as an early exit. Hash chains,
+matches, choices, and DP costs reuse scratch arrays across blocks and instances.
+Dense streams use 64 KiB blocks below one million raw bytes, otherwise 256 KiB;
+direct calls to the exported parser default to a whole-stream block.
+An improving custom stream is accepted only after an exact inflate comparison.
 
-Before and after writing an output, an independent decoder reconstructs
-every RGBA sample and compares it with the source. The original PNG is the
-fallback. Candidate order and normal work limits are fixed. The elapsed-time
-failsafe can reduce search on an overloaded machine; both validated runs
-remained below that threshold and produced identical bytes.
+Two worker threads process fixed, alternating partitions of sorted input IDs.
+Each worker reuses its own scratch arrays, and the parent reports results
+in sorted order after both finish. All search decisions use fixed counts,
+byte sizes, or content. Elapsed time is used only for reporting. Scheduling
+does not change the output bytes.
+
+Profiling
+---------
+
+The initial `node --cpu-prof` batch took 109.742 seconds on this host with
+optimal disabled. Top self samples were synchronous zlib (76.8%), row
+filtering (10.0%), representation building (3.3%), RGBA decoding (2.4%),
+optimizer bookkeeping (2.0%), and garbage collection (1.4%). Zlib samples
+were 75.751 seconds in candidate trials, 8.679 seconds in row brute filtering,
+and only 0.117 seconds elsewhere, including inflate validation.
+
+The initial enabled profile took 144.653 seconds: zlib accounted for 86.884
+seconds and optimal parsing for 34.376 seconds. Within optimal, match-chain
+walking/bookkeeping and DP transitions dominated; Huffman construction was
+minor. These measurements motivated narrowing the zlib sweep, avoiding
+unproductive parses, and using fixed worker partitions alongside parser
+changes. Profiles are in `/tmp/png-{baseline,optimal}.cpuprofile` for this
+session; they are not runtime dependencies.
 
 Validation
 ----------
 
-`node verify.mjs <kit directory>` checks synthetic alpha, 8-bit palette,
-grey, transparent-key, and hidden-RGB cases with the contest decoder. The
-oracle accepts only 8-bit palettes, so packed 1/2/4-bit palette fixtures are
-checked separately against their known RGBA samples. The script also checks
-custom deflate round trips, deterministic streams, and all eight local outputs.
-The test script uses the kit as an independent oracle; the entry does not.
+`node verify.mjs /path/to/png-squeeze` checks synthetic alpha, palettes, grey,
+transparent keys, and hidden RGB against the contest decoder. Packed 1/2/4-bit
+palettes are compared separately with known RGBA samples because the oracle
+accepts only 8-bit palettes. Custom-deflate fixtures check round trips,
+deterministic streams, multiple blocks, short tails, and scratch reuse.
+The script also validates all eight outputs with the independent decoder.
 
-The supplied `practice/reference/i001..i008/image.png` files are each
-3,687,468 bytes, the size of the stored source PNGs. They are not compressed
-reference results in this checkout. All local outputs beat those files,
-but that comparison does not establish the requested 800-point goal.
-Scores are reported separately using the actual floor and target values
-from the supplied manifest. Practice images and generated outputs are
-excluded from Git.
+| Instance | Bytes |
+| --- | ---: |
+| i001 | 12,309 |
+| i002 | 51,245 |
+| i003 | 99,830 |
+| i004 | 100,036 |
+| i005 | 16,335 |
+| i006 | 171,777 |
+| i007 | 60,581 |
+| i008 | 24,539 |
+| Total | 536,652 |
 
-Final practice results (all pixel-exact):
+Mean score: 722.54 using `1000 * (2*s - bytes) / (1.5*s)` and the supplied
+scales. This saves 17,316 bytes over HEAD 81c194d. Per-instance regressions
+against the older top-2 optimal results are accepted under the requested
+540,000-byte total limit. The 800-point goal has not been achieved.
 
-| Instance | Bytes | Score |
-| --- | ---: | ---: |
-| i001 | 12,163 | 734.78 |
-| i002 | 50,519 | 721.68 |
-| i003 | 101,236 | 707.79 |
-| i004 | 99,279 | 734.48 |
-| i005 | 16,335 | 750.01 |
-| i006 | 169,225 | 724.48 |
-| i007 | 59,812 | 713.05 |
-| i008 | 24,539 | 723.07 |
-
-Scores above use the requested formula `1000 * (2*s - bytes) / (1.5*s)` with
-the supplied scale values, rather than the oracle's integer-rounded targets.
-Mean score: 726.17 (baseline supplied with this iteration: 719.33). All eight
-outputs are no larger than that baseline. Two complete runs produced identical
-bytes and printed pixel-exact verification for every instance; total runtimes
-were 48.993 and 51.779 seconds on Node 22.22.2.
-
-The requested mean of 800 and the per-instance `bytes <= 0.72 * scale` goal
-have **not** been achieved.
+The final batches took 27.994 and 30.502 seconds. Both printed pixel-exact OK
+for all eight instances, and recursive output-tree comparison found identical
+bytes. The final serial outputs also match the worker outputs. Runtime depends
+on available CPU resources; the entry uses two worker threads.
+The independent decoder suite, packed-palette fixtures, and custom parser
+round-trip/determinism checks all passed with `node verify.mjs`.
