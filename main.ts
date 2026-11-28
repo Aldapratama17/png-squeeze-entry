@@ -124,40 +124,69 @@ function tree(freq,max=15){
   return{lengths,codes};
 }
 function optimal(raw,blockSize=raw.length){
-  const N=raw.length,passes=N>3500000?4:5,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),ml=new Uint16Array(N),md=new Uint16Array(N);
+  const N=raw.length,passes=4,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),matches=new Uint32Array(N*6),counts=new Uint8Array(N);
+  const lengths=new Uint16Array(29),distances=new Uint16Array(29);
   for(let i=0;i<N-2;i++){
-    const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=64;const limit=Math.min(258,N-i);
-    if(i&&ml[i-1]>3&&md[i-1]===1){best=Math.min(limit,ml[i-1]-1);dist=1;while(best<limit&&raw[i+best]===raw[i+best-1])best++;}
+    const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=128;const limit=Math.min(258,N-i);
+    lengths.fill(0);distances.fill(0);
+    // Chains run nearest-first. A newly reached class therefore has its
+    // smallest distance; retain that endpoint as well as the longest match.
+    const preceding=i?matches[(i-1)*6]:0;
+    if((preceding&65535)===1&&(preceding>>>16)>3){best=Math.min(limit,(preceding>>>16)-1);dist=1;while(best<limit&&raw[i+best]===raw[i+best-1])best++;
+      for(let k=0;k<=LC[best];k++){lengths[k]=Math.min(best,k===28?258:LB[k+1]-1);distances[k]=1;}}
     while(best<limit&&p>=0&&i-p<=32768&&steps--){
       if(raw[p+best]===raw[i+best]&&raw[p]===raw[i]&&raw[p+1]===raw[i+1]&&raw[p+2]===raw[i+2]){
-        let l=3;while(l<limit&&raw[p+l]===raw[i+l])l++;
-        if(l>best){best=l;dist=i-p;if(l===limit)break;}
+        // Advancing a previous match preserves all but its first byte. This
+        // avoids rescanning 258 bytes at every position in repeated rows.
+        let l=i-p===(preceding&65535)?Math.max(3,Math.min(limit,(preceding>>>16)-1)):3;while(l<limit&&raw[p+l]===raw[i+l])l++;
+        if(l>best){for(let k=0;k<=LC[l];k++)if(!distances[k]){lengths[k]=Math.min(l,k===28?258:LB[k+1]-1);distances[k]=i-p;}best=l;dist=i-p;if(l===limit)break;}
       }
       const q=prev[p&32767];if(q>=p)break;p=q;
     }
-    if(best>2){ml[i]=best;md[i]=dist;}prev[i&32767]=head[hash];head[hash]=i;
+    if(best>2){
+      const base=i*6,last=LC[best];let count=1,lastDistance=dist;matches[base]=(best<<16)|dist;
+      // Same-distance shorter entries are dominated. Keep the five longest
+      // distinct-distance class improvements, reserving one slot for length 3–8.
+      for(let k=last;k>=0&&count<5;k--)if(distances[k]&&distances[k]!==lastDistance){matches[base+count++]=(lengths[k]<<16)|distances[k];lastDistance=distances[k];}
+      let shortClass=Math.min(5,last);while(shortClass&&distances[shortClass]!==distances[0])shortClass--;
+      const short=lengths[shortClass];
+      // The nearest short candidate can coincide with a retained endpoint.
+      if(short<(matches[base+count-1]>>>16))matches[base+count++]=(short<<16)|distances[0];
+      counts[i]=count;
+    }prev[i&32767]=head[hash];head[hash]=i;
   }
   const bytes=[];let bits=0,nb=0;
   function put(v,n){bits|=v<<nb;nb+=n;while(nb>=8){bytes.push(bits&255);bits>>>=8;nb-=8;}}
   function emit(t,s){put(t.codes[s],t.lengths[s]);}
   const co=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
   for(let start=0;start<N;start+=blockSize){
-    const end=Math.min(N,start+blockSize),n=end-start,choices=new Uint16Array(n),cost=new Float64Array(n+1);
+    const end=Math.min(N,start+blockSize),n=end-start,choices=new Uint16Array(n),choiceDistances=new Uint16Array(n),cost=new Float64Array(n+1);
     let lf=new Uint32Array(286),df=new Uint32Array(30);lf[256]=1;
     // Greedy frequencies seed a backwards shortest path over useful match lengths.
-    for(let i=start;i<end;){const l=Math.min(ml[i],end-i);if(l>=3){lf[257+LC[l]]++;df[DC[md[i]]]++;i+=l;}else lf[raw[i++]]++;}
+    for(let i=start;i<end;){const m=matches[i*6],l=Math.min(m>>>16,end-i);if(l>=3){lf[257+LC[l]]++;df[DC[m&65535]]++;i+=l;}else lf[raw[i++]]++;}
     let lt,dt;
     for(let pass=0;pass<passes;pass++){
       const oldLf=lf,oldDf=df;
-      lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Float64Array.from(dt.lengths,v=>v||12);
-      for(let j=n-1;j>=0;j--){const i=start+j;let best=lc[raw[i]]+cost[j+1],chosen=1,max=Math.min(ml[i],n-j);
-        if(max>=3){const d=DC[md[i]],base=dc[d]+DE[d];
-          for(let k=0;k<=LC[max];k++){const l=Math.min(max,k===28?258:LB[k+1]-1),c=base+lc[257+k]+LE[k]+cost[j+l];if(c<best){best=c;chosen=l;}}
-          for(let l=Math.max(3,max-3);l<max;l++){const k=LC[l],c=base+lc[257+k]+LE[k]+cost[j+l];if(c<best){best=c;chosen=l;}}
-        }cost[j]=best;choices[j]=chosen;
+      lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Float64Array.from(dt.lengths,(v,k)=>(v||12)+DE[k]),lengthCost=Float64Array.from(LE,(v,k)=>v+lc[257+k]);
+      for(let j=n-1;j>=0;j--){const i=start+j,offset=i*6,count=counts[i],remaining=n-j;let best=lc[raw[i]]+cost[j+1],chosen=1,distance=0,cheapest=Infinity;
+        // Candidate endpoints (including near-end lengths) and a literal are
+        // all independent DP transitions, so lazy matches require no heuristic.
+        for(let a=0;a<count;a++){
+          const m=matches[offset+a],max=Math.min(m>>>16,remaining),dist=m&65535,base=dc[DC[dist]];
+          if(max<3||base>=cheapest)continue;cheapest=base;
+          for(let l=Math.max(3,max-3);l<=max;l++){const c=base+lengthCost[LC[l]]+cost[j+l];if(c<best){best=c;chosen=l;distance=dist;}}
+        }
+        // Sweep boundaries once, merging the nearest useful distance from
+        // every candidate instead of repeating all 29 classes per candidate.
+        if(count){let a=0,base=Infinity,dist=0;const max=Math.min(matches[offset]>>>16,remaining);
+          for(let k=LC[max];k>=0&&max>=3;k--){const l=k===28?258:LB[k+1]-1;if(l>max)continue;
+            while(a<count&&Math.min(matches[offset+a]>>>16,remaining)>=l){const d=matches[offset+a++]&65535,c=dc[DC[d]];if(c<base){base=c;dist=d;}}
+            const c=base+lengthCost[k]+cost[j+l];if(c<best){best=c;chosen=l;distance=dist;}
+          }
+        }cost[j]=best;choices[j]=chosen;choiceDistances[j]=distance;
       }
       lf=new Uint32Array(286);df=new Uint32Array(30);lf[256]=1;
-      for(let j=0;j<n;){const l=choices[j];if(l>=3){lf[257+LC[l]]++;df[DC[md[start+j]]]++;}else lf[raw[start+j]]++;j+=l;}
+      for(let j=0;j<n;){const l=choices[j];if(l>=3){lf[257+LC[l]]++;df[DC[choiceDistances[j]]]++;}else lf[raw[start+j]]++;j+=l;}
       let same=true;for(let i=0;i<lf.length;i++)if(lf[i]!==oldLf[i]){same=false;break;}if(same)for(let i=0;i<df.length;i++)if(df[i]!==oldDf[i]){same=false;break;}if(same)break;
     }
     lt=tree(lf);dt=tree(df);let nl=286,nd=30;while(nl>257&&!lt.lengths[nl-1])nl--;while(nd>1&&!dt.lengths[nd-1])nd--;
@@ -170,14 +199,15 @@ function optimal(raw,blockSize=raw.length){
     const ct=tree(cf,7);let nc=19;while(nc>4&&!ct.lengths[co[nc-1]])nc--;
     put(end===N?1:0,1);put(2,2);put(nl-257,5);put(nd-1,5);put(nc-4,4);for(let i=0;i<nc;i++)put(ct.lengths[co[i]],3);
     for(const[s,v,n]of runs){emit(ct,s);put(v,n);}
-    for(let j=0;j<n;){const l=choices[j],i=start+j;if(l>=3){const k=LC[l],d=DC[md[i]];emit(lt,257+k);put(l-LB[k],LE[k]);emit(dt,d);put(md[i]-DB[d],DE[d]);}else emit(lt,raw[i]);j+=l;}emit(lt,256);
+    for(let j=0;j<n;){const l=choices[j],i=start+j;if(l>=3){const k=LC[l],dist=choiceDistances[j],d=DC[dist];emit(lt,257+k);put(l-LB[k],LE[k]);emit(dt,d);put(dist-DB[d],DE[d]);}else emit(lt,raw[i]);j+=l;}emit(lt,256);
   }
   if(nb)bytes.push(bits&255);let a=1,b=0;for(let i=0;i<N;){const end=Math.min(N,i+5552);for(;i<end;i++){a+=raw[i];b+=a;}a%=65521;b%=65521;}
   const tail=Buffer.alloc(4);tail.writeUInt32BE(((b<<16)|a)>>>0);return Buffer.concat([Buffer.from([0x78,0xda]),Buffer.from(bytes),tail]);
 }
+let optimalMs=0;
 function optimize(rgba){
-  const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map();
-  function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);if(!best||size<best.size)best={f,raw,name,z,size};return{f,raw,name,z,size};}
+  const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map(),candidates=[];
+  function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0),candidate={f,raw,name,z,size};if(!best||size<best.size)best=candidate;const previous=candidates.find(c=>c.f===f&&c.raw===raw);if(previous){if(size<previous.size)Object.assign(previous,candidate);}else candidates.push(candidate);return candidate;}
   function record(c){const prev=formBest.get(c.f);if(!prev||c.size<prev.size)formBest.set(c.f,c);}
   for(const f of fs){
     if(f.screenOnly){const stride=f.stride??W,raw=Buffer.alloc(H*(stride+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);record(trial(f,raw,'0',{level:6}));continue;}
@@ -192,17 +222,20 @@ function optimize(rgba){
       for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});}
   }
   const swept=performance.now();
-  for(const c of formBest.values()){if(c.f.name==='palette-luma')continue;try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}}
+  candidates.sort((a,b)=>a.size-b.size);
+  for(const c of candidates.slice(0,2)){if(optimalMs>30000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
   const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
 export { decode, forms, png, filterRows, optimal };
-if(process.env.PNG_SQUEEZE_LIBRARY!=='1')for(const id of readdirSync(input).sort()){
+const runStarted=performance.now();
+if(process.env.PNG_SQUEEZE_LIBRARY!=='1'){for(const id of readdirSync(input).sort()){
   let original;try{original=readFileSync(join(input,id,'image.png'));}catch{continue;}
   const start=performance.now(),rgba=decode(original,true),best=optimize(rgba);let result=png(best.f,best.z);
   try{if(!decode(result).equals(rgba))throw Error('pixel mismatch');}catch(err){console.error(id,'verification failed',String(err));result=original;}
   mkdirSync(join(output,id),{recursive:true});const target=join(output,id,'image.png');writeFileSync(target,result);
   if(!decode(readFileSync(target)).equals(rgba)){writeFileSync(target,original);throw Error('disk verification');}
-  console.log(id,result.length,best.f.name,best.name,((performance.now()-start)/1000).toFixed(3)+'s');
+  console.log(id,result.length,best.f.name,best.name,'pixel-exact OK',((performance.now()-start)/1000).toFixed(3)+'s');
   console.error(id,JSON.stringify(best.timing));
 }
+console.log('Total runtime:',((performance.now()-runStarted)/1000).toFixed(3)+'s');}
