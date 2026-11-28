@@ -4,7 +4,7 @@ PNG squeeze entry
 Run with Node 22:
 
 ```
-MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
+INPUT_DIR=practice/input OUTPUT_DIR=out node main.ts
 ```
 
 The defaults are `/input` and `/output`. The entry has no packages or runtime
@@ -50,7 +50,7 @@ remained below that threshold and produced identical bytes.
 Validation
 ----------
 
-`node verify.mjs /root/makefun/png-squeeze` checks synthetic alpha, 8-bit palette,
+`node verify.mjs <kit directory>` checks synthetic alpha, 8-bit palette,
 grey, transparent-key, and hidden-RGB cases with the contest decoder. The
 oracle accepts only 8-bit palettes, so packed 1/2/4-bit palette fixtures are
 checked separately against their known RGBA samples. The script also checks
