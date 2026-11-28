@@ -55,8 +55,10 @@ function forms(rgba){
   const out=[];
   if(!many){
     const colors=[...counts].map(([word,count])=>({word,count,r:word&255,g:(word>>>8)&255,b:(word>>>16)&255,a:word>>>24}));
-    for(const order of (grey?['count','first']:['count','luma','first'])){
-      const entries=colors.slice();entries.sort((a,b)=>(a.a===255)-(b.a===255)||(a.a!==255?a.a-b.a:0)||(order==='count'?b.count-a.count:order==='luma'?299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b):0));
+    for(const order of (grey?['count','first','alpha-luma']:['count','luma','first','alpha-luma'])){
+      const entries=colors.slice();entries.sort((a,b)=>order==='alpha-luma'?
+        (a.a===255?16:a.a>>>4)-(b.a===255?16:b.a>>>4)||299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b)||b.count-a.count:
+        (a.a===255)-(b.a===255)||(a.a!==255?a.a-b.a:0)||(order==='count'?b.count-a.count:order==='luma'?299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b):0));
       const depth=entries.length<=2?1:entries.length<=4?2:entries.length<=16?4:8,stride=Math.ceil(W*depth/8),map=new Map(entries.map((c,i)=>[c.word,i])),s=Buffer.alloc(H*stride),p=Buffer.alloc(entries.length*3);let nt=0;
       entries.forEach((c,i)=>{p[i*3]=c.r;p[i*3+1]=c.g;p[i*3+2]=c.b;if(c.a!==255)nt=i+1;});
       for(let i=0;i<W*H;i++){const x=i%W,y=Math.floor(i/W),v=map.get(rgba.readUInt32LE(i*4)),bit=x*depth;s[y*stride+(bit>>3)]|=v<<(8-depth-(bit&7));}
@@ -68,25 +70,37 @@ function forms(rgba){
     if(ct!==6)for(let i=0,j=0;i<rgba.length;i+=4){s[j++]=rgba[i];if(ct===2){s[j++]=rgba[i+1];s[j++]=rgba[i+2];}else if(ct===4)s[j++]=rgba[i+3];}
     const trns=!opaque&&keyOK&&key!==-1?(ct===0?Buffer.from([0,key&255]):Buffer.from([0,key>>>16,0,(key>>>8)&255,0,key&255])):null;
     out.push({ct,bpp,s,plte:null,trns,name:'channels-'+ct});
-  }return out;
+  }
+  // Keep the original alpha samples available for weighted filtering, including
+  // packed palette bytes and transparent-key channel representations.
+  if(!opaque)for(const f of out)f.rgba=rgba;
+  return out.filter((f,i)=>!out.slice(0,i).some(p=>p.ct===f.ct&&p.depth===f.depth&&p.s.equals(f.s)&&
+    (p.plte===f.plte||p.plte&&f.plte&&p.plte.equals(f.plte))&&(p.trns===f.trns||p.trns&&f.trns&&p.trns.equals(f.trns))));
 }
 function filterRows(f){
   const stride=f.stride??W*f.bpp,n=H*(stride+1),fixed=Array.from({length:5},()=>Buffer.allocUnsafe(n));
-  const sum=Buffer.allocUnsafe(n),pairs=Buffer.allocUnsafe(n),entropy=Buffer.allocUnsafe(n),seen=new Int32Array(65536);let stamp=0;
+  const sum=Buffer.allocUnsafe(n),pairs=Buffer.allocUnsafe(n),entropy=Buffer.allocUnsafe(n),alpha=Buffer.allocUnsafe(n),neighbours=Buffer.allocUnsafe(n),seen=new Int32Array(65536),alphaWeights=new Uint8Array(stride),neighbourWeights=new Uint8Array(stride);let stamp=0;
   for(let y=0;y<H;y++){
-    const o=y*stride,r=y*(stride+1);let bestS=Infinity,bestP=Infinity,bestE=Infinity,ts=0,tp=0,te=0;
+    const o=y*stride,r=y*(stride+1);let bestS=Infinity,bestP=Infinity,bestE=Infinity,bestA=Infinity,bestN=Infinity,ts=0,tp=0,te=0,ta=0,tn=0;
+    for(let x=0;x<stride;x++){
+      const pixel=y*W+(f.ct===3?Math.floor(x*8/f.depth):Math.floor(x/f.bpp)),v=f.s[o+x],transparent=f.rgba?.[pixel*4+3]===0;
+      alphaWeights[x]=transparent?2:1;
+      neighbourWeights[x]=transparent||x>=f.bpp&&v===f.s[o+x-f.bpp]||y&&v===f.s[o+x-stride]?2:1;
+    }
     for(let t=0;t<5;t++){
-      const dest=fixed[t];dest[r]=t;let ss=0,pp=0;const hist=new Uint32Array(256);stamp++;
+      const dest=fixed[t];dest[r]=t;let ss=0,pp=0,aa=0,nn=0;const hist=new Uint32Array(256);stamp++;
       for(let x=0;x<stride;x++){
         const a=x>=f.bpp?f.s[o+x-f.bpp]:0,b=y?f.s[o+x-stride]:0,c=y&&x>=f.bpp?f.s[o+x-stride-f.bpp]:0,v=(f.s[o+x]-(t===0?0:t===1?a:t===2?b:t===3?(a+b)>>1:paeth(a,b,c)))&255;
-        dest[r+1+x]=v;ss+=Math.min(v,256-v);hist[v]++;
+        dest[r+1+x]=v;const magnitude=Math.min(v,256-v);ss+=magnitude;aa+=magnitude*alphaWeights[x];nn+=magnitude*neighbourWeights[x];hist[v]++;
         if(x){const pair=(dest[r+x]<<8)|v;if(seen[pair]!==stamp){seen[pair]=stamp;pp++;}}
       }
       let ee=0;for(const c of hist)if(c)ee-=c*Math.log2(c/stride);
       if(ss<bestS){bestS=ss;ts=t;}if(pp<bestP){bestP=pp;tp=t;}if(ee<bestE){bestE=ee;te=t;}
+      if(aa<bestA){bestA=aa;ta=t;}if(nn<bestN){bestN=nn;tn=t;}
     }
     sum.set(fixed[ts].subarray(r,r+stride+1),r);pairs.set(fixed[tp].subarray(r,r+stride+1),r);entropy.set(fixed[te].subarray(r,r+stride+1),r);
-  }return{fixed,variants:[...fixed.map((raw,i)=>({raw,name:String(i)})),{raw:sum,name:'sum'},{raw:pairs,name:'pairs'},{raw:entropy,name:'entropy'}]};
+    alpha.set(fixed[ta].subarray(r,r+stride+1),r);neighbours.set(fixed[tn].subarray(r,r+stride+1),r);
+  }return{fixed,variants:[...fixed.map((raw,i)=>({raw,name:String(i)})),{raw:sum,name:'sum'},{raw:pairs,name:'pairs'},{raw:entropy,name:'entropy'},{raw:alpha,name:'sum-alpha'},{raw:neighbours,name:'sum-neighbours'}]};
 }
 function brute(f,fixed,level){
   const stride=(f.stride??W*f.bpp)+1,out=Buffer.allocUnsafe(H*stride);
@@ -124,7 +138,7 @@ function tree(freq,max=15){
   return{lengths,codes};
 }
 function optimal(raw,blockSize=raw.length){
-  const N=raw.length,passes=4,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),matches=new Uint32Array(N*6),counts=new Uint8Array(N);
+  const N=raw.length,passes=N>3500000?2:4,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),matches=new Uint32Array(N*6),counts=new Uint8Array(N),view=new DataView(raw.buffer,raw.byteOffset,N);
   const lengths=new Uint16Array(29),distances=new Uint16Array(29);
   for(let i=0;i<N-2;i++){
     const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=128;const limit=Math.min(258,N-i);
@@ -138,7 +152,9 @@ function optimal(raw,blockSize=raw.length){
       if(raw[p+best]===raw[i+best]&&raw[p]===raw[i]&&raw[p+1]===raw[i+1]&&raw[p+2]===raw[i+2]){
         // Advancing a previous match preserves all but its first byte. This
         // avoids rescanning 258 bytes at every position in repeated rows.
-        let l=i-p===(preceding&65535)?Math.max(3,Math.min(limit,(preceding>>>16)-1)):3;while(l<limit&&raw[p+l]===raw[i+l])l++;
+        let l=i-p===(preceding&65535)?Math.max(3,Math.min(limit,(preceding>>>16)-1)):3;
+        while(l+4<=limit&&view.getUint32(p+l,true)===view.getUint32(i+l,true))l+=4;
+        while(l<limit&&raw[p+l]===raw[i+l])l++;
         if(l>best){for(let k=0;k<=LC[l];k++)if(!distances[k]){lengths[k]=Math.min(l,k===28?258:LB[k+1]-1);distances[k]=i-p;}best=l;dist=i-p;if(l===limit)break;}
       }
       const q=prev[p&32767];if(q>=p)break;p=q;
@@ -167,23 +183,16 @@ function optimal(raw,blockSize=raw.length){
     let lt,dt;
     for(let pass=0;pass<passes;pass++){
       const oldLf=lf,oldDf=df;
-      lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Float64Array.from(dt.lengths,(v,k)=>(v||12)+DE[k]),lengthCost=Float64Array.from(LE,(v,k)=>v+lc[257+k]);
-      for(let j=n-1;j>=0;j--){const i=start+j,offset=i*6,count=counts[i],remaining=n-j;let best=lc[raw[i]]+cost[j+1],chosen=1,distance=0,cheapest=Infinity;
+      lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Uint8Array.from(DC,k=>(dt.lengths[k]||12)+DE[k]),lengthCost=Uint8Array.from(LC,k=>LE[k]+lc[257+k]);
+      for(let j=n-1;j>=0;j--){const i=start+j,offset=i*6,count=counts[i],remaining=n-j;let best=lc[raw[i]]+cost[j+1],chosen=1,distance=0;
         // Candidate endpoints (including near-end lengths) and a literal are
         // all independent DP transitions, so lazy matches require no heuristic.
         for(let a=0;a<count;a++){
-          const m=matches[offset+a],max=Math.min(m>>>16,remaining),dist=m&65535,base=dc[DC[dist]];
-          if(max<3||base>=cheapest)continue;cheapest=base;
-          for(let l=Math.max(3,max-3);l<=max;l++){const c=base+lengthCost[LC[l]]+cost[j+l];if(c<best){best=c;chosen=l;distance=dist;}}
+          const m=matches[offset+a],max=Math.min(m>>>16,remaining),dist=m&65535,base=dc[dist];
+          if(max<3)continue;
+          for(let l=Math.max(3,max-3);l<=max;l++){const c=base+lengthCost[l]+cost[j+l];if(c<best){best=c;chosen=l;distance=dist;}}
         }
-        // Sweep boundaries once, merging the nearest useful distance from
-        // every candidate instead of repeating all 29 classes per candidate.
-        if(count){let a=0,base=Infinity,dist=0;const max=Math.min(matches[offset]>>>16,remaining);
-          for(let k=LC[max];k>=0&&max>=3;k--){const l=k===28?258:LB[k+1]-1;if(l>max)continue;
-            while(a<count&&Math.min(matches[offset+a]>>>16,remaining)>=l){const d=matches[offset+a++]&65535,c=dc[DC[d]];if(c<base){base=c;dist=d;}}
-            const c=base+lengthCost[k]+cost[j+l];if(c<best){best=c;chosen=l;distance=dist;}
-          }
-        }cost[j]=best;choices[j]=chosen;choiceDistances[j]=distance;
+        cost[j]=best;choices[j]=chosen;choiceDistances[j]=distance;
       }
       lf=new Uint32Array(286);df=new Uint32Array(30);lf[256]=1;
       for(let j=0;j<n;){const l=choices[j];if(l>=3){lf[257+LC[l]]++;df[DC[choiceDistances[j]]]++;}else lf[raw[start+j]]++;j+=l;}
@@ -206,24 +215,32 @@ function optimal(raw,blockSize=raw.length){
 }
 let optimalMs=0;
 function optimize(rgba){
-  const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map(),candidates=[];
+  const started=performance.now(),fs=forms(rgba),formsMs=performance.now()-started;let best=null;const formBest=new Map(),candidates=[],weighted=[];
   function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0),candidate={f,raw,name,z,size};if(!best||size<best.size)best=candidate;const previous=candidates.find(c=>c.f===f&&c.raw===raw);if(previous){if(size<previous.size)Object.assign(previous,candidate);}else candidates.push(candidate);return candidate;}
   function record(c){const prev=formBest.get(c.f);if(!prev||c.size<prev.size)formBest.set(c.f,c);}
   for(const f of fs){
     if(f.screenOnly){const stride=f.stride??W,raw=Buffer.alloc(H*(stride+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);record(trial(f,raw,'0',{level:6}));continue;}
     const{fixed,variants}=filterRows(f);
     if(f.ct!==3||f.name==='palette-luma')variants.push({raw:brute(f,fixed,4),name:'brute4'});
-    for(const{raw,name}of variants)record(trial(f,raw,name,{level:6}));
+    for(const{raw,name}of variants){
+      // Equal rows are common (opaque alpha weights equal the existing sum).
+      // Avoid spending the sweep twice on byte-identical filtered candidates.
+      if(candidates.some(c=>c.f===f&&c.raw.equals(raw)))continue;
+      const c=trial(f,raw,name,{level:6});if(name.startsWith('sum-'))weighted.push(c);else record(c);
+    }
   }
   const filtered=performance.now();
-  for(const c of formBest.values()){
+  for(const c of new Set([...formBest.values(),...weighted])){
     for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
     if(!c.f.screenOnly){for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
       for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});}
   }
   const swept=performance.now();
   candidates.sort((a,b)=>a.size-b.size);
-  for(const c of candidates.slice(0,2)){if(optimalMs>30000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
+  // A single large RGB/RGBA parse keeps the complete batch within its work
+  // budget; smaller representations get both best zlib candidates.
+  const count=candidates[0].raw.length>2000000?1:2;
+  for(const c of candidates.slice(0,count)){if(optimalMs>30000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
   const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';

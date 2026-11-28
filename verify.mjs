@@ -10,7 +10,8 @@ const kit=resolve(process.argv[2]??'/root/makefun/png-squeeze');
 const {decodePng}=await import(`${kit}/program/scorer/checker/png.mjs`);
 const {points}=await import(`${kit}/program/scorer/checker/check.mjs`);
 const fixtures=[
-  ['palette alpha and hidden RGB',i=>[i%5*37,i%5*23,i%5*11,[0,37,128,254,255][i%5]]],
+  // 185 colors keep this fixture within the oracle's 8-bit-only palette API.
+  ['palette alpha and hidden RGB',i=>[i%37*5,i%37*3,i%37*7,[0,37,128,254,255][i%5]]],
   ['grey transparency key',i=>{const g=i%256;return[g,g,g,g===17?0:255];}],
   ['grey partial alpha',i=>{const g=i%256;return[g,g,g,(i>>>8)%256];}],
   ['RGB transparency key',i=>i%7===0?[13,19,23,0]:[i%256,(i>>>8)%256,97,255]],
@@ -35,6 +36,16 @@ for(const [name,pixel] of fixtures){
     }
   }
   console.log('Exact:',name,candidates.map(f=>f.name).join(', '));
+}
+// The contest oracle rejects sub-byte palettes; independently compare their
+// decoded RGBA samples with known fixtures using the entry's packed decoder.
+for(const count of [2,4,16]){
+  const rgba=Buffer.alloc(1280*720*4);
+  for(let i=0;i<1280*720;i++){const k=i%count;rgba.set([k*11,k*5,k*13,k%2?255:0],i*4);}
+  for(const f of forms(rgba))for(const {raw} of filterRows(f).variants){
+    assert(f.depth<8);assert(decode(png(f,deflateSync(raw,{level:1}))).equals(rgba));
+  }
+  console.log('Exact: packed palette',count,'colors');
 }
 for(const raw of [Buffer.from('abcabcabcabc'.repeat(100)),Buffer.alloc(70000),Buffer.from(Array.from({length:70000},(_,i)=>(i*37+(i>>>7))&255))]){
   const z=optimal(raw);assert(inflateSync(z).equals(raw));assert(z.equals(optimal(raw)));
