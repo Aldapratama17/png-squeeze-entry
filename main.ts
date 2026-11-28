@@ -55,12 +55,12 @@ function forms(rgba){
   const out=[];
   if(!many){
     const colors=[...counts].map(([word,count])=>({word,count,r:word&255,g:(word>>>8)&255,b:(word>>>16)&255,a:word>>>24}));
-    for(const order of ['count','luma','first']){
+    for(const order of (grey?['count']:['count','luma','first'])){
       const entries=colors.slice();entries.sort((a,b)=>(a.a===255)-(b.a===255)||(a.a!==255?a.a-b.a:0)||(order==='count'?b.count-a.count:order==='luma'?299*(a.r-b.r)+587*(a.g-b.g)+114*(a.b-b.b):0));
       const map=new Map(entries.map((c,i)=>[c.word,i])),s=Buffer.alloc(W*H),p=Buffer.alloc(entries.length*3);let nt=0;
       entries.forEach((c,i)=>{p[i*3]=c.r;p[i*3+1]=c.g;p[i*3+2]=c.b;if(c.a!==255)nt=i+1;});
       for(let i=0;i<s.length;i++)s[i]=map.get(rgba.readUInt32LE(i*4));
-      out.push({ct:3,bpp:1,s,plte:p,trns:nt?Buffer.from(entries.slice(0,nt).map(c=>c.a)):null,name:'palette-'+order});
+      out.push({ct:3,bpp:1,s,plte:p,trns:nt?Buffer.from(entries.slice(0,nt).map(c=>c.a)):null,name:'palette-'+order,screenOnly:grey});
     }
   }
   if(many||grey){
@@ -96,22 +96,100 @@ function brute(f,fixed,level){
     out.set(fixed[bt].subarray(o,o+stride),o);
   }return out;
 }
+// Length-limited canonical Huffman codes and a bounded shortest-path deflater.
+const LB=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+const LE=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+const DB=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+const DE=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+const LC=new Uint8Array(259),DC=new Uint8Array(32769);
+for(let k=0;k<LB.length;k++)for(let i=LB[k];i<=(k===28?258:LB[k+1]-1);i++)LC[i]=k;
+for(let k=0;k<DB.length;k++)for(let i=DB[k];i<=(k===29?32768:DB[k+1]-1);i++)DC[i]=k;
+function tree(freq,max=15){
+  const active=[];for(let i=0;i<freq.length;i++)if(freq[i])active.push(i);
+  if(active.length<2)for(let i=0;active.length<2;i++)if(!active.includes(i))active.push(i);
+  const nodes=active.map(i=>({w:freq[i]||1,s:i}));
+  while(nodes.length>1){nodes.sort((a,b)=>a.w-b.w);const a=nodes.shift(),b=nodes.shift();nodes.push({w:a.w+b.w,a,b});}
+  const lengths=new Uint8Array(freq.length),counts=new Int32Array(max+1);let overflow=0;
+  function walk(n,d){if(n.s!==undefined){if(d>max){d=max;overflow++;}counts[d]++;}else{walk(n.a,d+1);walk(n.b,d+1);}}walk(nodes[0],0);
+  while(overflow>0){let b=max-1;while(!counts[b])b--;counts[b]--;counts[b+1]+=2;counts[max]--;overflow-=2;}
+  active.sort((a,b)=>(freq[a]||1)-(freq[b]||1)||a-b);let at=0;
+  for(let b=max;b>0;b--)for(let k=0;k<counts[b];k++)lengths[active[at++]]=b;
+  const codes=new Uint16Array(freq.length),next=new Uint16Array(max+1);let c=0;
+  for(let b=1;b<=max;b++){c=(c+counts[b-1])*2;next[b]=c;}
+  for(let i=0;i<freq.length;i++){let n=lengths[i],v=next[n]++,r=0;for(let j=0;j<n;j++){r=(r<<1)|(v&1);v>>>=1;}codes[i]=r;}
+  return{lengths,codes};
+}
+function optimal(raw,blockSize=262144){
+  const N=raw.length,head=new Int32Array(65536).fill(-1),prev=new Int32Array(32768).fill(-1),ml=new Uint16Array(N),md=new Uint16Array(N);
+  for(let i=0;i<N-2;i++){
+    const hash=((raw[i]*251+raw[i+1])*251+raw[i+2])&65535;let p=head[hash],best=2,dist=0,steps=64;const limit=Math.min(258,N-i);
+    if(i&&ml[i-1]>3&&md[i-1]===1){best=Math.min(limit,ml[i-1]-1);dist=1;while(best<limit&&raw[i+best]===raw[i+best-1])best++;}
+    while(best<limit&&p>=0&&i-p<=32768&&steps--){
+      if(raw[p+best]===raw[i+best]&&raw[p]===raw[i]&&raw[p+1]===raw[i+1]&&raw[p+2]===raw[i+2]){
+        let l=3;while(l<limit&&raw[p+l]===raw[i+l])l++;
+        if(l>best){best=l;dist=i-p;if(l===limit)break;}
+      }
+      const q=prev[p&32767];if(q>=p)break;p=q;
+    }
+    if(best>2){ml[i]=best;md[i]=dist;}prev[i&32767]=head[hash];head[hash]=i;
+  }
+  const bytes=[];let bits=0,nb=0;
+  function put(v,n){bits|=v<<nb;nb+=n;while(nb>=8){bytes.push(bits&255);bits>>>=8;nb-=8;}}
+  function emit(t,s){put(t.codes[s],t.lengths[s]);}
+  const co=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+  for(let start=0;start<N;start+=blockSize){
+    const end=Math.min(N,start+blockSize),n=end-start,choices=new Uint16Array(n),cost=new Float64Array(n+1);
+    let lf=new Uint32Array(286),df=new Uint32Array(30);lf[256]=1;
+    // Greedy frequencies seed a backwards shortest path over useful match lengths.
+    for(let i=start;i<end;){const l=Math.min(ml[i],end-i);if(l>=3){lf[257+LC[l]]++;df[DC[md[i]]]++;i+=l;}else lf[raw[i++]]++;}
+    let lt,dt;
+    for(let pass=0;pass<2;pass++){
+      lt=tree(lf);dt=tree(df);const lc=Float64Array.from(lt.lengths,v=>v||12),dc=Float64Array.from(dt.lengths,v=>v||12);
+      for(let j=n-1;j>=0;j--){const i=start+j;let best=lc[raw[i]]+cost[j+1],chosen=1,max=Math.min(ml[i],n-j);
+        if(max>=3){const d=DC[md[i]],base=dc[d]+DE[d];
+          for(let k=0;k<=LC[max];k++){const l=Math.min(max,k===28?258:LB[k+1]-1),c=base+lc[257+k]+LE[k]+cost[j+l];if(c<best){best=c;chosen=l;}}
+          for(let l=Math.max(3,max-3);l<max;l++){const k=LC[l],c=base+lc[257+k]+LE[k]+cost[j+l];if(c<best){best=c;chosen=l;}}
+        }cost[j]=best;choices[j]=chosen;
+      }
+      lf=new Uint32Array(286);df=new Uint32Array(30);lf[256]=1;
+      for(let j=0;j<n;){const l=choices[j];if(l>=3){lf[257+LC[l]]++;df[DC[md[start+j]]]++;}else lf[raw[start+j]]++;j+=l;}
+    }
+    lt=tree(lf);dt=tree(df);let nl=286,nd=30;while(nl>257&&!lt.lengths[nl-1])nl--;while(nd>1&&!dt.lengths[nd-1])nd--;
+    const lens=[...lt.lengths.subarray(0,nl),...dt.lengths.subarray(0,nd)],runs=[],cf=new Uint32Array(19);
+    for(let i=0;i<lens.length;){const v=lens[i];let count=1;while(i+count<lens.length&&lens[i+count]===v)count++;i+=count;
+      if(v===0){while(count>=11){const n=Math.min(138,count);runs.push([18,n-11,7]);cf[18]++;count-=n;}if(count>=3){runs.push([17,count-3,3]);cf[17]++;count=0;}}
+      else{runs.push([v,0,0]);cf[v]++;count--;while(count>=3){const n=Math.min(6,count);runs.push([16,n-3,2]);cf[16]++;count-=n;}}
+      while(count--){runs.push([v,0,0]);cf[v]++;}
+    }
+    const ct=tree(cf,7);let nc=19;while(nc>4&&!ct.lengths[co[nc-1]])nc--;
+    put(end===N?1:0,1);put(2,2);put(nl-257,5);put(nd-1,5);put(nc-4,4);for(let i=0;i<nc;i++)put(ct.lengths[co[i]],3);
+    for(const[s,v,n]of runs){emit(ct,s);put(v,n);}
+    for(let j=0;j<n;){const l=choices[j],i=start+j;if(l>=3){const k=LC[l],d=DC[md[i]];emit(lt,257+k);put(l-LB[k],LE[k]);emit(dt,d);put(md[i]-DB[d],DE[d]);}else emit(lt,raw[i]);j+=l;}emit(lt,256);
+  }
+  if(nb)bytes.push(bits&255);let a=1,b=0;for(let i=0;i<N;){const end=Math.min(N,i+5552);for(;i<end;i++){a+=raw[i];b+=a;}a%=65521;b%=65521;}
+  const tail=Buffer.alloc(4);tail.writeUInt32BE(((b<<16)|a)>>>0);return Buffer.concat([Buffer.from([0x78,0xda]),Buffer.from(bytes),tail]);
+}
 function optimize(rgba){
   let best=null;const shortlist=[];
   function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);if(!best||size<best.size)best={f,raw,name,z,size};return{f,raw,name,z,size};}
   for(const f of forms(rgba)){
+    if(f.screenOnly){const raw=Buffer.alloc(H*(W+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*W,(y+1)*W),y*(W+1)+1);shortlist.push(trial(f,raw,'0',{level:6}));continue;}
     const{fixed,variants}=filterRows(f);
     if(f.ct!==3||f.name==='palette-luma')variants.push({raw:brute(f,fixed,4),name:'brute4'});
     for(const{raw,name}of variants)shortlist.push(trial(f,raw,name,{level:6}));
   }
   shortlist.sort((a,b)=>a.size-b.size);
-  for(const c of shortlist.slice(0,3)){
+  for(const c of shortlist.slice(0,1)){
     for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
     for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
-  }return best;
+    for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});
+  }
+  try{const z=optimal(best.raw);if(z.length<best.z.length&&inflateSync(z).equals(best.raw))best={...best,z,size:best.size-best.z.length+z.length};}catch(err){console.error('optimal parse fallback:',String(err));}
+  return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
-for(const id of readdirSync(input).sort()){
+export { decode, forms, png, filterRows, optimal };
+if(process.env.PNG_SQUEEZE_LIBRARY!=='1')for(const id of readdirSync(input).sort()){
   let original;try{original=readFileSync(join(input,id,'image.png'));}catch{continue;}
   const start=performance.now(),rgba=decode(original,true),best=optimize(rgba);let result=png(best.f,best.z);
   try{if(!decode(result).equals(rgba))throw Error('pixel mismatch');}catch(err){console.error(id,'verification failed',String(err));result=original;}
