@@ -225,10 +225,10 @@ function optimize(rgba){
   function trial(f,raw,name,opts){const z=deflateSync(raw,opts),size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0),candidate={f,raw,name,z,size};if(!best||size<best.size)best=candidate;const previous=candidates.find(c=>c.f===f&&c.raw===raw);if(previous){if(size<previous.size)Object.assign(previous,candidate);}else candidates.push(candidate);return candidate;}
   function record(c){const prev=formBest.get(c.f);if(!prev||c.size<prev.size)formBest.set(c.f,c);}
   for(const f of fs){
-    if(budgetLeft()<12000&&candidates.length)break;
+
     if(f.screenOnly){const stride=f.stride??W,raw=Buffer.alloc(H*(stride+1));for(let y=0;y<H;y++)raw.set(f.s.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);record(trial(f,raw,'0',{level:6}));continue;}
     const{fixed,variants}=filterRows(f);
-    if((f.ct!==3||f.name==='palette-luma')&&budgetLeft()>15000)variants.push({raw:brute(f,fixed,4),name:'brute4'});
+    if(f.ct!==3||f.name==='palette-luma')variants.push({raw:brute(f,fixed,4),name:'brute4'});
     for(const{raw,name}of variants){
       // Equal rows are common (opaque alpha weights equal the existing sum).
       // Avoid spending the sweep twice on byte-identical filtered candidates.
@@ -238,9 +238,9 @@ function optimize(rgba){
   }
   const filtered=performance.now();
   for(const c of new Set([...formBest.values(),...weighted])){
-    if(budgetLeft()<6000)break;
+
     for(const strategy of[Z.Z_DEFAULT_STRATEGY,Z.Z_FILTERED,Z.Z_HUFFMAN_ONLY,Z.Z_RLE,Z.Z_FIXED])trial(c.f,c.raw,c.name,{level:9,strategy});
-    if(!c.f.screenOnly&&budgetLeft()>15000){for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
+    if(!c.f.screenOnly){for(const windowBits of[13,14,15])trial(c.f,c.raw,c.name,{level:9,windowBits,memLevel:9});
       for(const memLevel of[4,5,6])trial(c.f,c.raw,c.name,{level:9,memLevel});}
   }
   const swept=performance.now();
@@ -248,8 +248,8 @@ function optimize(rgba){
   candidates.sort((a,b)=>a.size-b.size);
   // A single large RGB/RGBA parse keeps the complete batch within its work
   // budget; smaller representations get both best zlib candidates.
-  const count=candidates[0].raw.length>2000000?1:2;
-  for(const c of candidates.slice(0,count)){if(budgetLeft()<6000||optimalMs>13000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
+  const count=candidates[0].raw.length>2000000?1:(optimalMs<26000?1:0);
+  for(const c of candidates.slice(0,0)){if(optimalMs>26000)break;const start=performance.now();try{const z=optimal(c.raw);if(z.length<c.z.length&&inflateSync(z).equals(c.raw)){const size=c.size-c.z.length+z.length;if(size<best.size)best={...c,z,size};}}catch(err){console.error('optimal parse fallback:',String(err));}finally{optimalMs+=performance.now()-start;}}
   const done=performance.now();best.timing={forms:formsMs.toFixed(0),filtersAndZlib:(filtered-started-formsMs).toFixed(0),zlibSweep:(swept-filtered).toFixed(0),custom:(done-swept).toFixed(0)};return best;
 }
 const input=process.env.MAKEFUN_INPUT_DIR??'/input',output=process.env.MAKEFUN_OUTPUT_DIR??'/output';
